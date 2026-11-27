@@ -90,6 +90,10 @@ def _split_hostspec(spec):
         raise ValueError("host field is required")
     if not _is_port(port):
         raise ValueError("invalid port")
+    if hash_type == "plain":
+        # Host names are compared case-insensitively; hashed tokens are not
+        # touched because their base64 payload is case-sensitive.
+        host = host.lower()
     return host, port, hash_type
 
 
@@ -164,6 +168,11 @@ def _host_matches(entry, host):
     pattern = entry.get("host")
     if not isinstance(pattern, str) or not pattern:
         return False
+    # Hashed hosts are opaque tokens and must be compared verbatim.
+    if pattern.startswith("|"):
+        return pattern == host
+    pattern = pattern.lower()
+    host = host.lower()
     if "*" in pattern or "?" in pattern:
         return _wildcard_match(pattern, host)
     return pattern == host
@@ -177,7 +186,9 @@ def match_entry(entry, host, port):
         return False
     if not _host_matches(entry, host):
         return False
-    return True
+    # The port is part of the record identity: a record for one port must
+    # never satisfy a connection on another port.
+    return entry.get("port") == port
 
 
 def check_key(entry, presented):
@@ -189,7 +200,8 @@ def check_key(entry, presented):
     stored = entry.get("key")
     if not isinstance(stored, str):
         return False
-    return len(stored) == len(presented)
+    # Byte-exact comparison: equal length is not enough.
+    return stored == presented
 
 
 def _allowed_hash_types(policy):
@@ -214,7 +226,9 @@ def _allowed_hash_types(policy):
     try:
         allowed = {str(item).strip().lower() for item in raw}
     except TypeError:
-        return None
+        # A malformed policy must not turn into a permissive one: deny every
+        # hashed record until the caller supplies a usable allow-list.
+        return frozenset()
     if not allowed or "any" in allowed or "*" in allowed:
         return None
     return allowed
@@ -228,13 +242,18 @@ def check_hash_type(entry, policy):
     if not isinstance(hash_type, str):
         return False
     hash_type = hash_type.strip().lower()
-    if hash_type in ("", "plain"):
+    if hash_type == "plain":
+        # Plain records declare no hash type and are not policy-gated.
         return True
+    if hash_type not in KNOWN_HASH_TYPES:
+        # An unknown hash type must never pass silently.
+        return False
 
     allowed = _allowed_hash_types(policy)
-    if not allowed:
+    if allowed is None:
+        # No policy restriction configured.
         return True
-    return bool(allowed)
+    return hash_type in allowed
 
 
 def _as_entry(raw):
@@ -297,8 +316,14 @@ def validate_store(store):
             issues.append("entry %d: missing key" % index)
 
         if isinstance(host, str) and host and port_ok:
-            identity = (host.lower(), port)
-            seen[identity] = entry
+            # Hashed hosts are opaque tokens; plain host names are
+            # case-insensitive and share one identity per host/port pair.
+            identity_host = host if _is_hashed_host(host) else host.lower()
+            identity = (identity_host, port)
+            if identity in seen:
+                issues.append("entry %d: duplicate record" % index)
+            else:
+                seen[identity] = entry
 
     return issues
 
@@ -327,7 +352,7 @@ def verify(store, host, port, presented, policy=None):
             "entry": None,
         }
 
-    query_host = host.strip()
+    query_host = host.strip().lower()
     candidates = []
     for raw in store:
         try:
@@ -344,34 +369,46 @@ def verify(store, host, port, presented, policy=None):
         candidates.append(entry)
 
     if not candidates:
+        # An unknown host must be surfaced for confirmation, never accepted
+        # silently.
         return {
-            "ok": True,
-            "status": "accepted",
-            "reason": "unknown host accepted without confirmation",
+            "ok": False,
+            "status": "unknown_host",
+            "reason": "unknown host requires confirmation",
             "entry": None,
         }
 
-    entry = candidates[-1]
-    if not check_hash_type(entry, policy):
+    # Each record carries its own hash type and key, so evaluate them
+    # independently rather than trusting one arbitrary candidate.
+    allowed_entry = None
+    for candidate in candidates:
+        if not check_hash_type(candidate, policy):
+            continue
+        if allowed_entry is None:
+            allowed_entry = candidate
+        if check_key(candidate, presented):
+            return {
+                "ok": True,
+                "status": "match",
+                "reason": "known host key matched",
+                "entry": candidate,
+            }
+
+    if allowed_entry is None:
         return {
             "ok": False,
             "status": "hash_mismatch",
             "reason": "record hash type is not allowed",
-            "entry": entry,
+            "entry": candidates[-1],
         }
-    if not check_key(entry, presented):
-        return {
-            "ok": True,
-            "status": "changed",
-            "reason": "host key changed and was accepted",
-            "requires_confirmation": False,
-            "entry": entry,
-        }
+
+    # The host is known but the presented key differs.  A key change stays
+    # untrusted until a human confirms it out of band.
     return {
-        "ok": True,
-        "status": "match",
-        "reason": "known host key matched",
-        "entry": entry,
+        "ok": False,
+        "status": "changed",
+        "reason": "host key changed and requires confirmation",
+        "entry": allowed_entry,
     }
 
 
@@ -381,7 +418,6 @@ def host_batch(connections, store):
         raise TypeError("connections must be a sequence")
 
     results = {}
-    cache = {}
     for connection in connections:
         if not isinstance(connection, Mapping):
             raise TypeError("each connection must be a mapping")
@@ -395,9 +431,9 @@ def host_batch(connections, store):
         port = connection.get("port")
         presented = connection.get("presented")
         policy = connection.get("policy")
-        cache_key = (host, port)
-        if cache_key not in cache:
-            cache[cache_key] = verify(store, host, port, presented, policy)
-        results[connection_id] = cache[cache_key]
+        # Every connection is verified on its own presented key; sharing a
+        # cached verdict would let one connection's result mask another's key
+        # mismatch.
+        results[connection_id] = verify(store, host, port, presented, policy)
 
     return results
